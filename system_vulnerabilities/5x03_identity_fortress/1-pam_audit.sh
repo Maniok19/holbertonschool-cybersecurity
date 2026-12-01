@@ -1,277 +1,203 @@
 #!/bin/bash
-#
-# 1-pam_audit.sh - PAM Configuration Audit Script
-# Reports on current authentication settings for security assessment
-#
+# Je vérifie les réglages PAM et SSH sans modifier la configuration.
 
 set -o pipefail
 
-PAM_DIR="/etc/pam.d"
-LOGIN_DEFS="/etc/login.defs"
-SSHD_CONFIG="/etc/ssh/sshd_config"
+pam_directory=/etc/pam.d
+auth_file=$pam_directory/common-auth
+password_file=$pam_directory/common-password
+sshd_pam_file=$pam_directory/sshd
+ssh_config_file=/etc/ssh/sshd_config
+login_defaults=/etc/login.defs
 
-# Colors (disabled if not TTY)
-if [ -t 1 ]; then
-    RED=$'\033[0;31m'
-    GREEN=$'\033[0;32m'
-    YELLOW=$'\033[0;33m'
-    NC=$'\033[0m'
-else
-    RED=""; GREEN=""; YELLOW=""; NC=""
-fi
+has_module()
+{
+    local module_name=$1
+    local file_path=$2
 
-echo "=== PAM Configuration Audit ==="
-echo
-
-# ---------------------------------------------------------------------------
-# Helper: check if a PAM module is present in a file
-# ---------------------------------------------------------------------------
-module_present() {
-    local file="$1" module="$2"
-    [ -r "$file" ] && grep -qE "^[^#]*${module}" "$file"
+    [ -r "$file_path" ] || return 1
+    grep -Eq "^[[:space:]]*[^#].*${module_name}([.]so)?([[:space:]]|$)" \
+        "$file_path"
 }
 
-# ---------------------------------------------------------------------------
-# Audit a single PAM file
-# ---------------------------------------------------------------------------
-audit_pam_file() {
-    local pamfile="$1"
-    local fullpath="$PAM_DIR/$pamfile"
+get_login_default()
+{
+    local setting_name=$1
+    local default_value=$2
+    local setting_value
 
-    echo "$fullpath:"
-
-    if [ ! -r "$fullpath" ]; then
-        echo "  ${RED}[MISSING or unreadable]${NC}"
-        echo
-        return
-    fi
-
-    # Print active (non-comment, non-empty) lines
-    local has_content=0
-    while IFS= read -r line; do
-        # Strip leading whitespace
-        local trimmed="${line#"${line%%[![:space:]]*}"}"
-        # Skip blank and comments
-        [[ -z "$trimmed" || "$trimmed" == \#* ]] && continue
-        has_content=1
-
-        # Parse: type control module [args]
-        local type control module args
-        read -r type control module args <<< "$trimmed"
-
-        # Strip leading path from module
-        local modname="${module##*/}"
-
-        case "$modname" in
-            pam_unix.so)
-                if [[ " $args " == *" nullok "* ]]; then
-                    echo "  ${YELLOW}pam_unix.so: Standard password authentication (nullok - EMPTY PASSWORDS ALLOWED)${NC}"
-                else
-                    echo "  pam_unix.so: Standard password authentication"
-                fi
-                ;;
-            pam_deny.so)
-                echo "  pam_deny.so: Fallback deny"
-                ;;
-            pam_faillock.so)
-                echo "  ${GREEN}pam_faillock.so: Account lockout module present${NC}"
-                ;;
-            pam_tally2.so)
-                echo "  pam_tally2.so: Account lockout (legacy) present"
-                ;;
-            pam_pwquality.so|pam_cracklib.so)
-                echo "  ${GREEN}${modname}: Password complexity enforcement${NC} (args: ${args:-none})"
-                ;;
-            pam_pwhistory.so)
-                echo "  ${GREEN}pam_pwhistory.so: Password history enforcement${NC} (args: ${args:-none})"
-                ;;
-            pam_tacplus.so|pam_google_authenticator.so|pam_u2f.so|pam_oath.so|pam_duo.so)
-                echo "  ${GREEN}${modname}: MFA module present${NC}"
-                ;;
-            pam_sss.so|pam_ldap.so|pam_krb5.so)
-                echo "  ${modname}: Network/enterprise auth module"
-                ;;
-            @include|include|substack)
-                echo "  $type $module"
-                ;;
-            *)
-                echo "  $type $control $modname ${args:+($args)}"
-                ;;
-        esac
-    done < "$fullpath"
-
-    [ "$has_content" -eq 0 ] && echo "  ${YELLOW}[no active rules]${NC}"
-    echo
+    setting_value=$(awk -v key="$setting_name" \
+        '$1 == key && $1 !~ /^#/ { value = $2 } END { print value }' \
+        "$login_defaults" 2>/dev/null)
+    printf '%s' "${setting_value:-$default_value}"
 }
 
-# ---------------------------------------------------------------------------
-# Section: common-auth / common-password / common-account / common-session
-# ---------------------------------------------------------------------------
-for f in common-auth common-password common-account common-session; do
-    audit_pam_file "$f"
-done
+get_ssh_setting()
+{
+    local setting_name=$1
+    local fallback_value=$2
+    local setting_value
 
-# ---------------------------------------------------------------------------
-# Section: sshd PAM config
-# ---------------------------------------------------------------------------
-audit_pam_file "sshd"
+    if command -v sshd >/dev/null 2>&1; then
+        setting_value=$(sshd -T 2>/dev/null | \
+            awk -v key="$setting_name" '$1 == key { print $2; exit }')
+    fi
 
-# ---------------------------------------------------------------------------
-# Section: Complexity / history enforcement summary (common-password)
-# ---------------------------------------------------------------------------
-echo "Complexity enforcement:"
-if module_present "$PAM_DIR/common-password" "pam_pwquality.so" || \
-   module_present "$PAM_DIR/common-password" "pam_cracklib.so"; then
-    echo "  ${GREEN}ENABLED${NC}"
-else
-    echo "  ${RED}NONE${NC}"
-fi
+    if [ -z "$setting_value" ] && [ -r "$ssh_config_file" ]; then
+        setting_value=$(awk -v key="$setting_name" '
+            tolower($1) == tolower(key) && $1 !~ /^#/ { value = $2 }
+            END { print value }
+        ' "$ssh_config_file")
+    fi
 
-echo "History enforcement:"
-if module_present "$PAM_DIR/common-password" "pam_pwhistory.so"; then
-    echo "  ${GREEN}ENABLED${NC}"
-else
-    echo "  ${RED}NONE${NC}"
-fi
-echo
+    printf '%s' "${setting_value:-$fallback_value}"
+}
 
-# ---------------------------------------------------------------------------
-# Section: Account lockout
-# ---------------------------------------------------------------------------
-echo "Account Lockout:"
-if module_present "$PAM_DIR/common-auth" "pam_faillock.so" || \
-   module_present "$PAM_DIR/common-account" "pam_faillock.so"; then
-    echo "  pam_faillock: ${GREEN}CONFIGURED${NC}"
-    grep -hE "^[^#]*pam_faillock" "$PAM_DIR"/common-* 2>/dev/null | sed 's/^/    /'
-else
-    echo "  pam_faillock: ${RED}NOT CONFIGURED${NC}"
-fi
+check_package_processes()
+{
+    local active_processes
 
-if module_present "$PAM_DIR/common-auth" "pam_tally2.so" || \
-   module_present "$PAM_DIR/common-account" "pam_tally2.so"; then
-    echo "  pam_tally2: ${GREEN}CONFIGURED${NC}"
-else
-    echo "  pam_tally2: ${RED}NOT CONFIGURED${NC}"
-fi
-echo
+    if ! command -v pgrep >/dev/null 2>&1; then
+        printf '  Process check: pgrep unavailable\n'
+        return 0
+    fi
 
-# ---------------------------------------------------------------------------
-# Section: Password aging (login.defs)
-# ---------------------------------------------------------------------------
-echo "Password Aging:"
-if [ -r "$LOGIN_DEFS" ]; then
-    get_def() {
-        local key="$1"
-        awk -v k="$key" '$1==k && $1 !~ /^#/ {print $2; found=1} END{if(!found) print ""}' "$LOGIN_DEFS"
-    }
-    max_days=$(get_def PASS_MAX_DAYS)
-    min_days=$(get_def PASS_MIN_DAYS)
-    warn_days=$(get_def PASS_WARN_AGE)
+    active_processes=$(
+        {
+            pgrep -a -f 'apt|dpkg' || true
+            pgrep -a -x unattended-upgrade || true
+            pgrep -a -x packagekitd || true
+        } 2>/dev/null
+    )
 
-    max_days=${max_days:-unset}
-    min_days=${min_days:-unset}
-    warn_days=${warn_days:-unset}
-
-    # Interpretation
-    if [ "$max_days" = "unset" ]; then
-        echo "  Default max days: unset (no expiry configured in login.defs)"
-    elif [ "$max_days" -ge 99999 ] 2>/dev/null; then
-        echo "  Default max days: ${max_days} (effectively disabled)"
-    elif [ "$max_days" -gt 365 ] 2>/dev/null; then
-        echo "  Default max days: ${max_days} (${YELLOW}exceeds 1 year${NC})"
+    if [ -n "$active_processes" ]; then
+        printf '%s\n' "$active_processes" | sed 's/^/  Active: /'
     else
-        echo "  Default max days: ${max_days}"
+        printf '  No apt/dpkg process running\n'
     fi
+}
 
-    echo "  Default min days: ${min_days}"
-    echo "  Default warn days: ${warn_days}"
+check_package_locks()
+{
+    local lock_file
+    local lock_files=(
+        /var/lib/dpkg/lock-frontend
+        /var/lib/dpkg/lock
+        /var/lib/apt/lists/lock
+        /var/cache/apt/archives/lock
+    )
+
+    for lock_file in "${lock_files[@]}"; do
+        [ -e "$lock_file" ] || continue
+        if command -v fuser >/dev/null 2>&1 && fuser -s "$lock_file"; then
+            printf '  In use: %s\n' "$lock_file"
+        else
+            printf '  Present, no holder detected: %s\n' "$lock_file"
+        fi
+    done
+}
+
+printf '=== PAM Configuration Audit ===\n\n'
+
+printf 'Package Manager Activity:\n'
+check_package_processes
+printf 'Package Manager Lock Files (inspection only):\n'
+check_package_locks
+printf '\n'
+
+printf '%s:\n' "$auth_file"
+if has_module pam_unix "$auth_file"; then
+    printf '  pam_unix.so: Standard password authentication\n'
 else
-    echo "  ${RED}${LOGIN_DEFS} not readable${NC}"
+    printf '  pam_unix.so: NOT CONFIGURED\n'
 fi
-echo
-
-# ---------------------------------------------------------------------------
-# Section: SSH authentication
-# ---------------------------------------------------------------------------
-echo "SSH Authentication:"
-if [ -r "$SSHD_CONFIG" ]; then
-    # grab the *effective* (last) setting, ignoring comments
-    ssh_get() {
-        local key="$1"
-        awk -v k="$key" '
-            $0 ~ /^[[:space:]]*#/ { next }
-            tolower($1)==tolower(k) { val=$2; found=1 }
-            END { if(found) print val; else print "" }
-        ' "$SSHD_CONFIG"
-    }
-
-    pw=$(ssh_get PasswordAuthentication)
-    pk=$(ssh_get PubkeyAuthentication)
-    # Only shown when explicitly set; sshd defaults vary by version
-    cr=$(ssh_get ChallengeResponseAuthentication)
-    [ -z "$cr" ] && cr=$(ssh_get KbdInteractiveAuthentication)
-
-    if [ -z "$pw" ]; then
-        echo "  PasswordAuthentication: ${YELLOW}not set (default yes on most distros - INSECURE)${NC}"
-    elif [ "${pw,,}" = "yes" ]; then
-        echo "  PasswordAuthentication: ${RED}${pw} (INSECURE)${NC}"
-    else
-        echo "  PasswordAuthentication: ${pw}"
-    fi
-
-    if [ -z "$pk" ]; then
-        echo "  PubkeyAuthentication: ${YELLOW}not set (default yes)${NC}"
-    else
-        echo "  PubkeyAuthentication: ${pk}"
-    fi
-
-    if [ -z "$cr" ]; then
-        echo "  ChallengeResponseAuthentication: not set (default no)"
-    else
-        echo "  ChallengeResponseAuthentication: ${cr}"
-    fi
+if has_module pam_deny "$auth_file"; then
+    printf '  pam_deny.so: Fallback deny\n'
 else
-    echo "  ${RED}${SSHD_CONFIG} not readable${NC}"
-fi
-echo
-
-# ---------------------------------------------------------------------------
-# Summary / scoring
-# ---------------------------------------------------------------------------
-weak=0
-
-# Complexity
-module_present "$PAM_DIR/common-password" "pam_pwquality.so" || \
-module_present "$PAM_DIR/common-password" "pam_cracklib.so" || weak=$((weak+1))
-
-# History
-module_present "$PAM_DIR/common-password" "pam_pwhistory.so" || weak=$((weak+1))
-
-# Lockout
-module_present "$PAM_DIR/common-auth" "pam_faillock.so" || \
-module_present "$PAM_DIR/common-account" "pam_faillock.so" || \
-module_present "$PAM_DIR/common-auth" "pam_tally2.so" || weak=$((weak+1))
-
-# Password aging
-if [ -r "$LOGIN_DEFS" ]; then
-    pmax=$(awk '$1=="PASS_MAX_DAYS" && $1 !~ /^#/ {print $2}' "$LOGIN_DEFS")
-    if [ -z "$pmax" ] || { [ "$pmax" -ge 99999 ] 2>/dev/null; }; then
-        weak=$((weak+1))
-    fi
+    printf '  pam_deny.so: NOT CONFIGURED\n'
 fi
 
-# SSH password auth
-if [ -r "$SSHD_CONFIG" ]; then
-    spw=$(awk '$0 !~ /^[[:space:]]*#/ && tolower($1)=="passwordauthentication"{v=tolower($2)} END{print v}' "$SSHD_CONFIG")
-    if [ -z "$spw" ] || [ "$spw" = "yes" ]; then
-        weak=$((weak+1))
-    fi
-fi
-
-if [ "$weak" -eq 0 ]; then
-    echo "Summary: Identity controls are ${GREEN}STRONG${NC}"
-elif [ "$weak" -le 2 ]; then
-    echo "Summary: Identity controls are ${YELLOW}MODERATE${NC} (${weak} issue(s))"
+printf '\n%s:\n' "$password_file"
+if has_module pam_unix "$password_file"; then
+    printf '  pam_unix.so: Password change handling\n'
 else
-    echo "Summary: Identity controls are ${RED}WEAK${NC} (${weak} issue(s))"
+    printf '  pam_unix.so: NOT CONFIGURED\n'
+fi
+if has_module pam_pwquality "$password_file" || \
+    has_module pam_cracklib "$password_file"; then
+    printf '  Complexity enforcement: CONFIGURED\n'
+else
+    printf '  Complexity enforcement: NONE\n'
+fi
+if has_module pam_pwhistory "$password_file" || \
+    has_module pam_unix "$password_file" && \
+    grep -Eq 'remember=[0-9]+' "$password_file"; then
+    printf '  History enforcement: CONFIGURED\n'
+else
+    printf '  History enforcement: NONE\n'
+fi
+
+printf '\n%s:\n' "$sshd_pam_file"
+if [ -r "$sshd_pam_file" ] && \
+    grep -Eq '^[[:space:]]*@include[[:space:]]+common-auth' \
+        "$sshd_pam_file"; then
+    printf '  @include common-auth\n'
+else
+    printf '  common-auth: NOT INCLUDED\n'
+fi
+if has_module pam_google_authenticator "$sshd_pam_file" || \
+    has_module pam_oath "$sshd_pam_file" || \
+    has_module pam_duo "$sshd_pam_file"; then
+    printf '  MFA modules: CONFIGURED\n'
+else
+    printf '  MFA modules: NONE\n'
+fi
+
+printf '\nAccount Lockout:\n'
+if grep -RqsE '^[[:space:]]*[^#].*pam_faillock([.]so)?([[:space:]]|$)' \
+    "$pam_directory" 2>/dev/null; then
+    printf '  pam_faillock: CONFIGURED\n'
+else
+    printf '  pam_faillock: NOT CONFIGURED\n'
+fi
+if grep -RqsE '^[[:space:]]*[^#].*pam_tally2([.]so)?([[:space:]]|$)' \
+    "$pam_directory" 2>/dev/null; then
+    printf '  pam_tally2: CONFIGURED\n'
+else
+    printf '  pam_tally2: NOT CONFIGURED\n'
+fi
+
+printf '\nPassword Aging:\n'
+printf '  Default max days: %s\n' \
+    "$(get_login_default PASS_MAX_DAYS 99999)"
+printf '  Default min days: %s\n' \
+    "$(get_login_default PASS_MIN_DAYS 0)"
+printf '  Default warn days: %s\n' \
+    "$(get_login_default PASS_WARN_AGE 7)"
+
+printf '\nSSH Authentication:\n'
+password_auth=$(get_ssh_setting passwordauthentication yes)
+public_key_auth=$(get_ssh_setting pubkeyauthentication yes)
+keyboard_auth=$(get_ssh_setting kbdinteractiveauthentication '')
+if [ -z "$keyboard_auth" ]; then
+    keyboard_auth=$(get_ssh_setting challengeresponseauthentication no)
+fi
+
+if [ "$password_auth" = yes ]; then
+    printf '  PasswordAuthentication: yes (INSECURE)\n'
+else
+    printf '  PasswordAuthentication: %s\n' "$password_auth"
+fi
+printf '  PubkeyAuthentication: %s\n' "$public_key_auth"
+printf '  ChallengeResponseAuthentication: %s\n' "$keyboard_auth"
+
+if [ "$password_auth" = yes ] || \
+    ! has_module pam_pwquality "$password_file" || \
+    ! has_module pam_pwhistory "$password_file" || \
+    ! grep -RqsE '^[[:space:]]*[^#].*pam_faillock([.]so)?([[:space:]]|$)' \
+        "$pam_directory" 2>/dev/null || \
+    ! has_module pam_google_authenticator "$sshd_pam_file"; then
+    printf '\nSummary: Identity controls are WEAK\n'
+else
+    printf '\nSummary: Identity controls are ENABLED\n'
 fi
