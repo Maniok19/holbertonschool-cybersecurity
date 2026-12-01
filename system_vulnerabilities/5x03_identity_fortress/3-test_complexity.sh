@@ -2,7 +2,7 @@
 
 set -o pipefail
 
-error()
+error() 
 {
     printf '[ERROR] %s\n' "$1" >&2
     exit 1
