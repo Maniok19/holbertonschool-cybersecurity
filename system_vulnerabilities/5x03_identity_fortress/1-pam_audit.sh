@@ -1,5 +1,4 @@
 #!/bin/bash
-# Je vérifie les réglages PAM et SSH sans modifier la configuration.
 
 set -o pipefail
 
