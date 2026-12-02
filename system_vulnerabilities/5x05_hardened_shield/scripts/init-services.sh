@@ -69,4 +69,10 @@ if [ "$web_ready" -ne 1 ]; then
 fi
 
 echo '[SUCCESS] SSH, Nginx, and Fail2ban started.'
-wait "$nginx_pid"
+
+if wait "$nginx_pid"; then
+    exit 0
+else
+    echo '[ERROR] Nginx exited unexpectedly.' >&2
+    exit 5
+fi
